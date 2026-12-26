@@ -86,6 +86,12 @@ async function clearEvidence() {
 async function runInference() {
     const hintsEl = document.getElementById('inference-hints');
     const logEl   = document.getElementById('evidence-log');
+
+    // Drop evidence on nodes or states that were removed in edit mode
+    for (const [node, state] of Object.entries(currentEvidence))
+        if (!globalNodeData[node]?.states.includes(state)) delete currentEvidence[node];
+    logEl.innerText = formatEvidence(currentEvidence);
+
     try {
         const res = await fetch(`http://localhost:8000/inference?project=${encodeURIComponent(currentProject)}`, {
             method: 'POST', headers: { 'Content-Type': 'application/json' },

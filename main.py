@@ -1,15 +1,27 @@
 import json
+import math
 import re
-from contextlib import asynccontextmanager
+import threading
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 import duckdb
-from fastapi import FastAPI, HTTPException, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from pgmpy.factors.discrete import TabularCPD
 from pgmpy.inference import VariableElimination
 from pgmpy.models import DiscreteBayesianNetwork
 from pydantic import BaseModel
+
+from network import (
+    NetworkError,
+    check_complete,
+    column_count,
+    remap_child_cpt,
+    validate_node,
+    zero_cpt,
+)
 
 # ── Project storage ──────────────────────────────────────────────────────────
 
@@ -18,6 +30,10 @@ PROJECTS_DIR.mkdir(exist_ok=True)
 
 _connections: dict[str, duckdb.DuckDBPyConnection] = {}
 DEFAULT_PROJECT = "default"
+
+# Endpoints run in a thread pool but share one connection per project, so
+# requests must not interleave inside each other's transactions.
+_lock = threading.RLock()
 
 
 def _init_schema(conn: duckdb.DuckDBPyConnection) -> None:
@@ -90,6 +106,20 @@ def _get_conn(project: str) -> duckdb.DuckDBPyConnection:
     return _connections[project]
 
 
+@contextmanager
+def _open_project(project: str):
+    """Exclusive access to a project; all changes are committed or none are."""
+    with _lock:
+        conn = _get_conn(project)
+        conn.execute("BEGIN TRANSACTION")
+        try:
+            yield conn
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
+        conn.execute("COMMIT")
+
+
 # ── App lifecycle ────────────────────────────────────────────────────────────
 
 @asynccontextmanager
@@ -109,25 +139,51 @@ app.add_middleware(
 )
 
 
+@app.exception_handler(NetworkError)
+def network_error_handler(_request: Request, exc: NetworkError):
+    return JSONResponse(status_code=422, content={"detail": str(exc)})
+
+
 # ── Helpers ──────────────────────────────────────────────────────────────────
 
-def normalize_cpt(cpt: list, n_child: int) -> list:
-    """Normalize each column to sum to 1; zero columns become uniform."""
-    if not cpt or not cpt[0]:
-        return cpt
-    result = [row[:] for row in cpt]
-    for c in range(len(result[0])):
-        col_sum = sum(result[r][c] for r in range(n_child))
-        if col_sum <= 0:
-            for r in range(n_child):
-                result[r][c] = 1.0 / n_child
-        elif abs(col_sum - 1.0) > 1e-9:
-            for r in range(n_child):
-                result[r][c] /= col_sum
-    return result
+def normalize_cpt(cpt: list) -> list:
+    """Scale each column to sum to 1. Columns must not be empty (see check_complete)."""
+    sums = [sum(col) for col in zip(*cpt)]
+    return [[p / total for p, total in zip(row, sums)] for row in cpt]
 
 
-def _load_graph(conn: duckdb.DuckDBPyConnection) -> tuple[dict, list]:
+def _write_cpt(conn: duckdb.DuckDBPyConnection, node_int_id: int, cpt: list) -> None:
+    conn.execute("DELETE FROM cpt WHERE node_id = ?", (node_int_id,))
+    conn.executemany(
+        "INSERT INTO cpt (node_id, col_index, state_index, probability) VALUES (?, ?, ?, ?)",
+        [
+            (node_int_id, c, r, float(prob))
+            for r, row in enumerate(cpt)
+            for c, prob in enumerate(row)
+        ],
+    )
+
+
+def _node_id(conn: duckdb.DuckDBPyConnection, name: str) -> int | None:
+    row = conn.execute("SELECT id FROM node WHERE name = ?", (name,)).fetchone()
+    return row[0] if row else None
+
+
+def _detach_parent(conn: duckdb.DuckDBPyConnection, parent: str, child: str, graph: dict) -> dict:
+    """Remove one parent and reset the child's CPT, whose columns no longer apply."""
+    parents = [p for p in graph[child]["parents"] if p != parent]
+    states = {p: graph[p]["states"] for p in parents}
+    cpt = zero_cpt(len(graph[child]["states"]), column_count(parents, states))
+    child_id = _node_id(conn, child)
+    conn.execute(
+        "DELETE FROM relation WHERE source = ? AND target = ?",
+        (_node_id(conn, parent), child_id),
+    )
+    _write_cpt(conn, child_id, cpt)
+    return {"parents": parents, "cpt": cpt}
+
+
+def _load_graph(conn: duckdb.DuckDBPyConnection) -> tuple[dict, list, dict, dict]:
     """
     Read all nodes, relations, and CPT rows from a project connection.
 
@@ -237,7 +293,8 @@ def list_projects():
 
 @app.post("/projects")
 def create_project(body: ProjectCreate):
-    _get_conn(body.name)   # creates the file + schema if new
+    with _lock:
+        _get_conn(body.name)   # creates the file + schema if new
     return {"status": "created", "name": body.name}
 
 
@@ -246,11 +303,12 @@ def delete_project(name: str):
     _validate_project(name)
     if name == DEFAULT_PROJECT:
         raise HTTPException(status_code=400, detail="Cannot delete the default project")
-    if name in _connections:
-        _connections[name].close()
-        del _connections[name]
-    db_path = PROJECTS_DIR / f"{name}.duckdb"
-    db_path.unlink(missing_ok=True)
+    with _lock:
+        if name in _connections:
+            _connections[name].close()
+            del _connections[name]
+        db_path = PROJECTS_DIR / f"{name}.duckdb"
+        db_path.unlink(missing_ok=True)
     return {"status": "deleted", "name": name}
 
 
@@ -258,40 +316,44 @@ def delete_project(name: str):
 
 @app.get("/labels")
 def get_labels(project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
-    return dict(conn.execute("SELECT name, color FROM label").fetchall())
+    with _open_project(project) as conn:
+        return dict(conn.execute("SELECT name, color FROM label").fetchall())
 
 
 @app.post("/label")
 def save_label(lbl: LabelData, project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
-    conn.execute(
-        "INSERT INTO label (name, color) VALUES (?, ?)"
-        " ON CONFLICT (name) DO UPDATE SET color = EXCLUDED.color",
-        (lbl.name, lbl.color),
-    )
+    with _open_project(project) as conn:
+        conn.execute(
+            "INSERT INTO label (name, color) VALUES (?, ?)"
+            " ON CONFLICT (name) DO UPDATE SET color = EXCLUDED.color",
+            (lbl.name, lbl.color),
+        )
     return {"status": "success"}
 
 
 @app.post("/edge")
 def save_edge(edge: EdgeData, project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
-    src = conn.execute("SELECT id FROM node WHERE name = ?", (edge.from_id,)).fetchone()
-    tgt = conn.execute("SELECT id FROM node WHERE name = ?", (edge.to_id,)).fetchone()
-    if not src or not tgt:
-        raise HTTPException(status_code=404, detail="Node not found")
-    conn.execute(
-        "UPDATE relation SET label = ?, properties = ? WHERE source = ? AND target = ?",
-        (edge.label, json.dumps(edge.properties), src[0], tgt[0]),
-    )
+    with _open_project(project) as conn:
+        updated = conn.execute(
+            "UPDATE relation SET label = ?, properties = ? WHERE source = ? AND target = ?"
+            " RETURNING source",
+            (
+                edge.label,
+                json.dumps(edge.properties),
+                _node_id(conn, edge.from_id),
+                _node_id(conn, edge.to_id),
+            ),
+        ).fetchall()
+        if not updated:
+            raise HTTPException(status_code=404, detail="Edge not found")
     return {"status": "success"}
 
 
 @app.get("/network")
 def get_network(project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
-    node_dict, relations_raw, edge_labels, edge_props = _load_graph(conn)
-    label_colors = dict(conn.execute("SELECT name, color FROM label").fetchall())
+    with _open_project(project) as conn:
+        node_dict, relations_raw, edge_labels, edge_props = _load_graph(conn)
+        label_colors = dict(conn.execute("SELECT name, color FROM label").fetchall())
     nodes, edges = [], []
 
     for name, data in node_dict.items():
@@ -325,155 +387,148 @@ def get_network(project: str = Query(DEFAULT_PROJECT)):
 
 @app.post("/node")
 def save_node(node: NodeData, project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
+    """Create or update a node.
 
-    existing = conn.execute("SELECT id FROM node WHERE name = ?", (node.id,)).fetchone()
-    if existing:
-        node_int_id = existing[0]
-        conn.execute(
-            "UPDATE node SET states = ?, label = ?, properties = ? WHERE id = ?",
-            (node.states, node.label, json.dumps(node.properties), node_int_id),
+    If its states changed, the CPTs of its children are realigned; those are
+    returned in `updated_nodes`.
+    """
+    with _open_project(project) as conn:
+        graph, *_ = _load_graph(conn)
+        # Names are unique case-insensitively
+        conflict = next(
+            (n for n in graph if n != node.id and n.lower() == node.id.lower()), None
         )
-    else:
-        # Reject if a case-variant already exists (names are unique case-insensitively)
-        conflict = conn.execute(
-            "SELECT name FROM node WHERE LOWER(name) = LOWER(?) AND name != ?",
-            (node.id, node.id),
-        ).fetchone()
-        if conflict:
+        if node.id not in graph and conflict:
             raise HTTPException(
                 status_code=409,
                 detail=(
-                    f"Node name '{node.id}' conflicts with existing node '{conflict[0]}'. "
+                    f"Node name '{node.id}' conflicts with existing node '{conflict}'. "
                     "Node names must be unique case-insensitively."
                 ),
             )
-        node_int_id = conn.execute(
-            "INSERT INTO node (name, states, label, properties) VALUES (?, ?, ?, ?) RETURNING id",
-            (node.id, node.states, node.label, json.dumps(node.properties)),
-        ).fetchone()[0]
+        validate_node(node.id, node.states, node.parents, node.cpt, graph)
 
-    # Preserve edge labels and properties before wiping parent relations — they
-    # are set independently via POST /edge and must survive a node save.
-    existing_edge_data: dict[int, tuple[str, str]] = {
-        src: (lbl or "", props or "{}")
-        for src, lbl, props in conn.execute(
-            "SELECT source, label, properties FROM relation WHERE target = ?",
-            (node_int_id,),
-        ).fetchall()
-    }
-    conn.execute("DELETE FROM relation WHERE target = ?", (node_int_id,))
-    if node.parents:
-        placeholders = ", ".join("?" * len(node.parents))
-        parent_id_map = {
-            name: pid
-            for name, pid in conn.execute(
-                f"SELECT name, id FROM node WHERE name IN ({placeholders})",
-                node.parents,
+        updated_nodes = {}
+        if node.id in graph:
+            node_int_id = _node_id(conn, node.id)
+            if node.states != graph[node.id]["states"]:
+                for name, child in graph.items():
+                    if node.id in child["parents"]:
+                        cpt = remap_child_cpt(child, node.id, node.states, graph)
+                        _write_cpt(conn, _node_id(conn, name), cpt)
+                        updated_nodes[name] = {"parents": child["parents"], "cpt": cpt}
+            conn.execute(
+                "UPDATE node SET states = ?, label = ?, properties = ? WHERE id = ?",
+                (node.states, node.label, json.dumps(node.properties), node_int_id),
+            )
+        else:
+            node_int_id = conn.execute(
+                "INSERT INTO node (name, states, label, properties) VALUES (?, ?, ?, ?) RETURNING id",
+                (node.id, node.states, node.label, json.dumps(node.properties)),
+            ).fetchone()[0]
+
+        # Edge labels and properties are set via POST /edge and must survive a node save.
+        edge_data = {
+            src: (lbl or "", props or "{}")
+            for src, lbl, props in conn.execute(
+                "SELECT source, label, properties FROM relation WHERE target = ?",
+                (node_int_id,),
             ).fetchall()
         }
-        conn.executemany(
-            "INSERT INTO relation (source, target, position, label, properties) VALUES (?, ?, ?, ?, ?)",
-            [
-                (
-                    parent_id_map[p],
-                    node_int_id,
-                    pos,
-                    existing_edge_data.get(parent_id_map[p], ("", "{}"))[0],
-                    existing_edge_data.get(parent_id_map[p], ("", "{}"))[1],
-                )
-                for pos, p in enumerate(node.parents)
-                if p in parent_id_map
-            ],
-        )
+        conn.execute("DELETE FROM relation WHERE target = ?", (node_int_id,))
+        for pos, parent in enumerate(node.parents):
+            parent_id = _node_id(conn, parent)
+            lbl, props = edge_data.get(parent_id, ("", "{}"))
+            conn.execute(
+                "INSERT INTO relation (source, target, position, label, properties)"
+                " VALUES (?, ?, ?, ?, ?)",
+                (parent_id, node_int_id, pos, lbl, props),
+            )
+        _write_cpt(conn, node_int_id, node.cpt)
 
-    conn.execute("DELETE FROM cpt WHERE node_id = ?", (node_int_id,))
-    rows = [
-        (node_int_id, c, r, float(prob))
-        for r, row in enumerate(node.cpt)
-        for c, prob in enumerate(row)
-    ]
-    conn.executemany(
-        "INSERT INTO cpt (node_id, col_index, state_index, probability) VALUES (?, ?, ?, ?)",
-        rows,
-    )
-
-    return {"status": "success"}
+    return {"status": "success", "updated_nodes": updated_nodes}
 
 
 @app.delete("/edge")
 def delete_edge(from_id: str, to_id: str, project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
-    src = conn.execute("SELECT id FROM node WHERE name = ?", (from_id,)).fetchone()
-    tgt = conn.execute("SELECT id FROM node WHERE name = ?", (to_id,)).fetchone()
-    if not src or not tgt:
-        return {"status": "not found"}
-    conn.execute("DELETE FROM relation WHERE source = ? AND target = ?", (src[0], tgt[0]))
-    return {"status": "success"}
+    """Delete an edge. The child's CPT is reset and returned in `updated_nodes`."""
+    with _open_project(project) as conn:
+        graph, *_ = _load_graph(conn)
+        if to_id not in graph or from_id not in graph[to_id]["parents"]:
+            return {"status": "not found", "updated_nodes": {}}
+        updated_nodes = {to_id: _detach_parent(conn, from_id, to_id, graph)}
+    return {"status": "success", "updated_nodes": updated_nodes}
 
 
 @app.delete("/node/{node_id}")
 def delete_node(node_id: str, project: str = Query(DEFAULT_PROJECT)):
-    conn = _get_conn(project)
-    int_id_row = conn.execute("SELECT id FROM node WHERE name = ?", (node_id,)).fetchone()
-    if not int_id_row:
-        return {"status": "not found"}
-    int_id = int_id_row[0]
-
-    conn.execute("DELETE FROM cpt WHERE node_id = ?", (int_id,))
-    conn.execute("DELETE FROM relation WHERE source = ? OR target = ?", (int_id, int_id))
-    conn.execute("DELETE FROM node WHERE id = ?", (int_id,))
-
-    return {"status": "success"}
+    """Delete a node. Its children's CPTs are reset and returned in `updated_nodes`."""
+    with _open_project(project) as conn:
+        graph, *_ = _load_graph(conn)
+        if node_id not in graph:
+            return {"status": "not found", "updated_nodes": {}}
+        updated_nodes = {
+            name: _detach_parent(conn, node_id, name, graph)
+            for name, child in graph.items()
+            if node_id in child["parents"]
+        }
+        int_id = _node_id(conn, node_id)
+        conn.execute("DELETE FROM cpt WHERE node_id = ?", (int_id,))
+        conn.execute("DELETE FROM relation WHERE target = ?", (int_id,))
+        conn.execute("DELETE FROM node WHERE id = ?", (int_id,))
+    return {"status": "success", "updated_nodes": updated_nodes}
 
 
 @app.post("/inference")
 def run_inference(req: InferenceRequest, project: str = Query(DEFAULT_PROJECT)):
-    try:
-        conn = _get_conn(project)
+    with _open_project(project) as conn:
         node_dict, *_ = _load_graph(conn)
-        model = DiscreteBayesianNetwork()
+    if not node_dict:
+        return {}
 
-        for node_id, data in node_dict.items():
-            if not data["parents"]:
-                model.add_node(node_id)
-            for p in data["parents"]:
-                model.add_edge(p, node_id)
+    for name, state in req.evidence.items():
+        if name not in node_dict:
+            raise NetworkError(f"Evidence refers to unknown node '{name}'.")
+        if state not in node_dict[name]["states"]:
+            raise NetworkError(f"'{state}' is not a state of node '{name}'.")
+    check_complete(node_dict)
 
-        for node_id, data in node_dict.items():
-            parent_cards = [len(node_dict[p]["states"]) for p in data["parents"]]
-            safe_cpt = normalize_cpt(data["cpt"], len(data["states"]))
-            cpd = TabularCPD(
-                variable=node_id,
-                variable_card=len(data["states"]),
-                values=safe_cpt,
-                evidence=data["parents"] if data["parents"] else None,
-                evidence_card=parent_cards if data["parents"] else None,
-                state_names={
-                    node_id: data["states"],
-                    **{p: node_dict[p]["states"] for p in data["parents"]},
-                },
-            )
-            model.add_cpds(cpd)
-
-        valid_evidence = {k: v for k, v in req.evidence.items() if k in node_dict}
-        infer = VariableElimination(model)
-        results = {}
-
-        for node_id, data in node_dict.items():
-            if node_id in valid_evidence:
-                results[node_id] = {
-                    s: (1.0 if s == valid_evidence[node_id] else 0.0)
-                    for s in data["states"]
-                }
-            else:
-                res = infer.query(variables=[node_id], evidence=valid_evidence)
-                results[node_id] = {
-                    data["states"][i]: round(float(res.values[i]), 4)
-                    for i in range(len(data["states"]))
-                }
-
-        return results
-
+    try:
+        return _infer(node_dict, req.evidence)
+    except NetworkError:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _infer(node_dict: dict, evidence: dict[str, str]) -> dict:
+    model = DiscreteBayesianNetwork()
+    model.add_nodes_from(node_dict)
+    for node_id, data in node_dict.items():
+        for p in data["parents"]:
+            model.add_edge(p, node_id)
+
+    for node_id, data in node_dict.items():
+        parents = data["parents"]
+        model.add_cpds(TabularCPD(
+            variable=node_id,
+            variable_card=len(data["states"]),
+            values=normalize_cpt(data["cpt"]),
+            evidence=parents or None,
+            evidence_card=[len(node_dict[p]["states"]) for p in parents] or None,
+            state_names={n: node_dict[n]["states"] for n in [node_id, *parents]},
+        ))
+
+    infer = VariableElimination(model)
+    results = {}
+    for node_id, data in node_dict.items():
+        if node_id in evidence:
+            results[node_id] = {
+                s: (1.0 if s == evidence[node_id] else 0.0) for s in data["states"]
+            }
+            continue
+        values = infer.query(variables=[node_id], evidence=evidence, show_progress=False).values
+        if not all(math.isfinite(v) for v in values):
+            raise NetworkError("This combination of evidence has zero probability.")
+        results[node_id] = {s: round(float(v), 4) for s, v in zip(data["states"], values)}
+    return results

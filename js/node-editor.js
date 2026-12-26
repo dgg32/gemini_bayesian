@@ -1,3 +1,34 @@
+// ── Backend calls ─────────────────────────────────────────────────────────────
+
+// Send a change to the backend. Returns the response body, or null after
+// telling the user why the change was rejected.
+async function sendChange(method, path, body) {
+    const sep = path.includes('?') ? '&' : '?';
+    const options = { method };
+    if (body) {
+        options.headers = { 'Content-Type': 'application/json' };
+        options.body = JSON.stringify(body);
+    }
+    try {
+        const res = await fetch(`http://localhost:8000${path}${sep}project=${encodeURIComponent(currentProject)}`, options);
+        const data = await res.json().catch(() => ({}));
+        if (res.ok) return data;
+        const detail = typeof data.detail === 'string' ? data.detail : JSON.stringify(data.detail ?? res.statusText);
+        alert(`Not saved: ${detail}`);
+    } catch (e) {
+        alert(`Not saved: could not reach the backend (${e.message}).`);
+    }
+    return null;
+}
+
+// Apply parents/CPTs that the backend changed as a consequence of an edit
+function applyUpdatedNodes(updatedNodes) {
+    for (const [id, changes] of Object.entries(updatedNodes || {})) {
+        globalNodeData[id] = { ...globalNodeData[id], ...changes };
+        nodesSet.update({ id, title: formatTooltip(globalNodeData[id]) });
+    }
+}
+
 // ── Unsaved-changes indicators ────────────────────────────────────────────────
 
 function markNodeDirty()  { document.getElementById('node-dirty-badge').style.display = 'inline-block'; }
@@ -95,10 +126,7 @@ async function saveEdgeLabel() {
     if (!currentEdge) return;
     const label      = document.getElementById('edge-label-input').value.trim();
     const properties = { ...currentEdgeProperties };
-    await fetch(`http://localhost:8000/edge?project=${encodeURIComponent(currentProject)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ from_id: currentEdge.from, to_id: currentEdge.to, label, properties })
-    });
+    if (!await sendChange('POST', '/edge', { from_id: currentEdge.from, to_id: currentEdge.to, label, properties })) return;
     currentEdge.edgeLabel   = label;
     currentEdge.properties  = properties;
     // Update the vis-network edge label and tooltip
@@ -120,35 +148,15 @@ async function deleteEdge() {
     const { from: fromId, to: toId } = currentEdge;
     if (!confirm(`Delete edge "${fromId} → ${toId}"?`)) return;
 
-    // Remove from backend
-    await fetch(
-        `http://localhost:8000/edge?from_id=${encodeURIComponent(fromId)}&to_id=${encodeURIComponent(toId)}&project=${encodeURIComponent(currentProject)}`,
-        { method: 'DELETE' }
-    );
+    const result = await sendChange('DELETE', `/edge?from_id=${encodeURIComponent(fromId)}&to_id=${encodeURIComponent(toId)}`);
+    if (!result) return;
 
     // Remove from vis-network
     const edgeArr = edgesSet.get({ filter: e => e.from === fromId && e.to === toId });
     edgeArr.forEach(e => edgesSet.remove(e.id));
 
-    // Downstream: update the child node (toId) — remove fromId from its parents, resize CPT
-    const child = globalNodeData[toId];
-    if (child && child.parents.includes(fromId)) {
-        const newParents = child.parents.filter(p => p !== fromId);
-        const newCols = newParents.length > 0
-            ? newParents.reduce((prod, p) => prod * (globalNodeData[p]?.states.length ?? 1), 1)
-            : 1;
-        const newCpt = child.states.map(() => Array(newCols).fill(0));
-        globalNodeData[toId] = { ...child, parents: newParents, cpt: newCpt };
-
-        await fetch(`http://localhost:8000/node?project=${encodeURIComponent(currentProject)}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                id: toId, states: child.states, parents: newParents, cpt: newCpt,
-                label: child.nodeLabel || '', properties: child.properties || {}
-            })
-        });
-        nodesSet.update({ id: toId, title: formatTooltip(globalNodeData[toId]) });
-    }
+    // The child lost a parent, so the backend reset its CPT
+    applyUpdatedNodes(result.updated_nodes);
 
     // Reset edge panel
     currentEdge = null;
@@ -171,10 +179,7 @@ async function addNewNode() {
     const states = ['Yes', 'No'];
     const cpt = [[0.5], [0.5]];
 
-    await fetch(`http://localhost:8000/node?project=${encodeURIComponent(currentProject)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id, states, parents: [], cpt, label: '', properties: {} })
-    });
+    if (!await sendChange('POST', '/node', { id, states, parents: [], cpt, label: '', properties: {} })) return;
 
     globalNodeData[id] = { id, states, parents: [], cpt, nodeLabel: '', properties: {} };
     nodesSet.add({
@@ -229,37 +234,32 @@ async function saveNode() {
         cpt = globalNodeData[nodeId]?.cpt ?? [];
     }
 
-    // Warn if any CPT column doesn't sum to 1 (backend will normalize silently)
+    // Warn about CPT columns that don't sum to 1 (normalized by the backend)
+    // and empty ones (allowed as a draft, but they block inference)
     if (cols > 0) {
-        const badCols = [];
+        const badCols = [], emptyCols = [];
         for (let c = 0; c < cols; c++) {
             const sum = cpt.reduce((acc, row) => acc + (row[c] ?? 0), 0);
-            if (Math.abs(sum - 1.0) > 0.001) badCols.push(c + 1);
+            if (sum === 0) emptyCols.push(c + 1);
+            else if (Math.abs(sum - 1.0) > 0.001) badCols.push(c + 1);
         }
-        if (badCols.length > 0) {
-            const colList = badCols.length === 1
-                ? `column ${badCols[0]}`
-                : `columns ${badCols.join(', ')}`;
-            if (!confirm(`${badCols.length === 1 ? 'Column' : 'Columns'} ${badCols.join(', ')} of the CPT ${badCols.length === 1 ? 'does' : 'do'} not sum to 1.\nThe backend will normalize ${badCols.length === 1 ? 'it' : 'them'} automatically. Save anyway?`)) return;
-        }
+        const warnings = [];
+        if (badCols.length > 0)
+            warnings.push(`CPT column(s) ${badCols.join(', ')} do not sum to 1 and will be normalized for inference.`);
+        if (emptyCols.length > 0)
+            warnings.push(`CPT column(s) ${emptyCols.join(', ')} are empty. Inference will not run until they are filled in.`);
+        if (warnings.length > 0 && !confirm(`${warnings.join('\n')}\n\nSave anyway?`)) return;
     }
 
     const nodeLabel  = document.getElementById('n-label').value.trim();
     const labelColor = document.getElementById('n-label-color').value;
     const properties = { ...currentProperties };
 
-    if (nodeLabel) {
-        labelColors[nodeLabel] = labelColor;
-        await fetch(`http://localhost:8000/label?project=${encodeURIComponent(currentProject)}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ name: nodeLabel, color: labelColor })
-        });
-    }
+    const result = await sendChange('POST', '/node', { id: nodeId, states, parents, cpt, label: nodeLabel, properties });
+    if (!result) return;
 
-    await fetch(`http://localhost:8000/node?project=${encodeURIComponent(currentProject)}`, {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ id: nodeId, states, parents, cpt, label: nodeLabel, properties })
-    });
+    if (nodeLabel && await sendChange('POST', '/label', { name: nodeLabel, color: labelColor }))
+        labelColors[nodeLabel] = labelColor;
 
     const nodeColor = (nodeLabel && labelColors[nodeLabel]) ? labelColors[nodeLabel] : '#ffffcc';
 
@@ -279,6 +279,9 @@ async function saveNode() {
             shape: 'box', color: nodeColor, font: { align: 'left', face: 'monospace' }
         });
     }
+
+    // Changing states realigns the children's CPTs on the backend
+    applyUpdatedNodes(result.updated_nodes);
 
     // Propagate new label color to all other canvas nodes in the same label
     if (nodeLabel) {
@@ -315,8 +318,8 @@ async function deleteNode() {
 
     if (!confirm(`Delete node "${nodeId}" and all its connected edges?`)) return;
 
-    // Delete from backend
-    await fetch(`http://localhost:8000/node/${encodeURIComponent(nodeId)}?project=${encodeURIComponent(currentProject)}`, { method: 'DELETE' });
+    const result = await sendChange('DELETE', `/node/${encodeURIComponent(nodeId)}`);
+    if (!result) return;
 
     // Remove all edges connected to this node
     edgesSet.get({ filter: e => e.from === nodeId || e.to === nodeId })
@@ -325,28 +328,9 @@ async function deleteNode() {
     // Remove the node from the canvas
     nodesSet.remove(nodeId);
 
-    // Update any child nodes that listed this node as a parent
-    const children = Object.values(globalNodeData).filter(n => n.parents.includes(nodeId));
-    for (const child of children) {
-        const newParents = child.parents.filter(p => p !== nodeId);
-        // Recompute CPT dimensions (reset to zeros)
-        const newCols = newParents.length > 0
-            ? newParents.reduce((prod, p) => prod * (globalNodeData[p]?.states.length ?? 1), 1)
-            : 1;
-        const newCpt = child.states.map(() => Array(newCols).fill(0));
-        globalNodeData[child.id] = { ...child, parents: newParents, cpt: newCpt };
-
-        await fetch(`http://localhost:8000/node?project=${encodeURIComponent(currentProject)}`, {
-            method: 'POST', headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-                id: child.id, states: child.states, parents: newParents, cpt: newCpt,
-                label: child.nodeLabel || '', properties: child.properties || {}
-            })
-        });
-        nodesSet.update({ id: child.id, title: formatTooltip(globalNodeData[child.id]) });
-    }
-
     delete globalNodeData[nodeId];
+    // The children lost a parent, so the backend reset their CPTs
+    applyUpdatedNodes(result.updated_nodes);
 
     // Reset panel
     resetEditorPanel();
