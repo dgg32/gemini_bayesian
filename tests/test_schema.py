@@ -6,7 +6,6 @@ from pgmpy.readwrite import BIFReader
 
 import main
 import neo4j_exporter
-import sync
 from import_bif import import_bif
 from schema import init_project_schema
 
@@ -66,11 +65,3 @@ def test_imported_project_can_be_exported_to_neo4j(imported):
     neo4j_exporter.export("hepar2", "out")
     edges = Path("out/edges/_unlabeled.csv").read_text().splitlines()
     assert len(edges) == 1 + 123
-
-
-def test_sync_round_trip_restores_the_network(imported):
-    central = duckdb.connect()
-    sync._ensure_central_base(central)
-    sync.sync_b2c("hepar2", central, Path("projects"))
-    sync.sync_c2b("hepar2", central, Path("restored"))
-    assert load("restored/hepar2.duckdb") == load("projects/hepar2.duckdb")

@@ -5,8 +5,11 @@ click index.html
 
 
 
-#sync bayesian networks to central duckdb
-python sync.py b2c --all 
+#publish all bayesian networks to central duckdb (stop uvicorn first)
+python sync.py publish
+
+#recreate project files that are missing locally from central duckdb
+python sync.py restore --all 
 
 
 

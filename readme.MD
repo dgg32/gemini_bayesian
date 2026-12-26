@@ -14,7 +14,7 @@ A browser-based visual editor for building, editing, and querying **Bayesian net
 - **BIF import** — load standard `.bif` Bayesian Interchange Format files
 - **Neo4j export** — export nodes and edges to CSV files grouped by label for Neo4j bulk import
 - **PuppyGraph export** — generate a PuppyGraph-compatible schema JSON from your network
-- **DuckLake sync** — optional synchronization with a DuckLake catalog
+- **Central knowledge graph** — publish all projects into one DuckDB graph, optionally mirrored to DuckLake
 
 ## Tech Stack
 
@@ -81,13 +81,25 @@ python neo4j_exporter.py <project_name> <output_folder>
 
 Produces `<label>.csv` node files and `edges/<label>.csv` edge files ready for `neo4j-admin import`.
 
+### Publishing the Central Knowledge Graph
+
+```bash
+python sync.py publish            # rebuild central.duckdb from all projects
+python sync.py restore <project>  # recreate a missing project file from it
+python sync_ducklake.py push      # optional: copy it to DuckLake
+```
+
+Stop the API server first, because DuckDB locks the files it has open.
+
+The project files are the source of truth, and `central.duckdb` is rebuilt every time, so don't edit it by hand. Nodes with the same name become one graph node. To merge nodes with different names, or keep nodes with the same name apart, give them an `iri` property such as `http://purl.obolibrary.org/obo/HP_0012378`.
+
 ### Exporting a PuppyGraph Schema
 
 ```bash
-python puppygraph_schema_exporter.py <project_name>
+python puppygraph_schema_exporter.py schema.json
 ```
 
-Prints (or writes) a PuppyGraph-compatible JSON schema derived from your node labels and edge labels.
+Writes a PuppyGraph-compatible JSON schema derived from the node and edge tables in `central.duckdb`.
 
 ## Project Structure
 
@@ -100,8 +112,8 @@ Prints (or writes) a PuppyGraph-compatible JSON schema derived from your node la
 ├── import_bif.py               # BIF file importer
 ├── neo4j_exporter.py           # Neo4j CSV exporter
 ├── puppygraph_schema_exporter.py
-├── sync.py                     # DuckDB sync utility
-├── sync_ducklake.py            # DuckLake catalog sync
+├── sync.py                     # Publishes projects to central.duckdb
+├── sync_ducklake.py            # Copies central.duckdb to/from DuckLake
 ├── ducklake_setup.ipynb        # DuckLake setup notebook
 ├── duckpgq.ipynb               # DuckPGQ exploration notebook
 ├── bif/                        # Example BIF network files

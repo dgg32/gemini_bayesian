@@ -1,16 +1,16 @@
 #!/usr/bin/env python3
 """
-sync_ducklake.py – Bidirectional mirror between central.duckdb and DuckLake.
+sync_ducklake.py – Copy central.duckdb to DuckLake, or back.
 
 Typical workflows
 -----------------
   Publish local work to the cloud:
-    python sync.py b2c --all          # Bayesian projects → central.duckdb
+    python sync.py publish            # Bayesian projects → central.duckdb
     python sync_ducklake.py push      # central.duckdb    → DuckLake
 
   Restore from the cloud (e.g. on a new machine):
     python sync_ducklake.py pull      # DuckLake          → central.duckdb
-    python sync.py c2b --all          # central.duckdb    → Bayesian projects
+    python sync.py restore --all      # central.duckdb    → missing projects
 
 Why not COPY FROM DATABASE?
 ---------------------------
@@ -45,7 +45,7 @@ DEFAULT_SRC = "central.duckdb"
 DEFAULT_DB  = "ducklake_bayesian"
 
 
-def _ducklake_tables(conn: duckdb.DuckDBPyConnection, db_name: str) -> list[str]:
+def _tables(conn: duckdb.DuckDBPyConnection, db_name: str) -> list[str]:
     return [
         r[0] for r in conn.execute(
             "SELECT table_name FROM information_schema.tables"
@@ -55,66 +55,61 @@ def _ducklake_tables(conn: duckdb.DuckDBPyConnection, db_name: str) -> list[str]
     ]
 
 
-def push(src_path: str, conn: duckdb.DuckDBPyConnection) -> None:
+def _graph_tables(conn: duckdb.DuckDBPyConnection, database: str) -> set[str]:
+    """Per-label tables, recognisable by their bayesian_network column."""
+    return {
+        r[0] for r in conn.execute(
+            "SELECT table_name FROM information_schema.columns"
+            " WHERE table_schema = 'main' AND table_catalog = ?"
+            " AND column_name = 'bayesian_network'",
+            (database,),
+        ).fetchall()
+    }
+
+
+def _mirror(conn: duckdb.DuckDBPyConnection, source: str, target: str) -> None:
     """
-    Full-replace mirror: for every table in src_path, drop the DuckLake copy
-    and recreate it via CREATE TABLE AS SELECT.  No constraints are copied.
+    Full-replace mirror: drop and recreate every table via CREATE TABLE AS SELECT.
+    No constraints are copied. Per-label tables that no longer exist in the source
+    are dropped, so that removed or renamed labels do not linger.
     """
+    # DuckPGQ's bookkeeping describes a graph in one specific database
+    tables = [t for t in _tables(conn, source) if not t.startswith("__duckpgq")]
+    if "project_node" not in tables:
+        raise RuntimeError(f"'{source}' contains no published projects; nothing was changed")
+
+    for tbl in sorted(_graph_tables(conn, target) - set(tables)):
+        print(f"  {tbl} … removed")
+        conn.execute(f'DROP TABLE "{target}".main."{tbl}"')
+    for tbl in tables:
+        print(f"  {tbl} … ", end="", flush=True)
+        conn.execute(f'DROP TABLE IF EXISTS "{target}".main."{tbl}"')
+        conn.execute(
+            f'CREATE TABLE "{target}".main."{tbl}" AS SELECT * FROM "{source}".main."{tbl}"'
+        )
+        n = conn.execute(f'SELECT COUNT(*) FROM "{target}".main."{tbl}"').fetchone()[0]
+        print(f"{n} rows")
+
+
+def push(src_path: str, conn: duckdb.DuckDBPyConnection, db_name: str) -> None:
     conn.execute(f"ATTACH '{src_path}' AS _src (READ_ONLY)")
     try:
-        tables = conn.execute(
-            "SELECT table_name FROM duckdb_tables()"
-            " WHERE database_name = '_src' AND schema_name = 'main'"
-        ).fetchall()
-
-        if not tables:
-            print(f"  No tables found in {src_path}.")
-            return
-
-        for (tbl,) in tables:
-            print(f"  {tbl} … ", end="", flush=True)
-            conn.execute(f'DROP TABLE IF EXISTS "{tbl}"')
-            conn.execute(f'CREATE TABLE "{tbl}" AS SELECT * FROM _src.main."{tbl}"')
-            n = conn.execute(f'SELECT COUNT(*) FROM "{tbl}"').fetchone()[0]
-            print(f"{n} rows")
+        _mirror(conn, "_src", db_name)
     finally:
-        try:
-            conn.execute("DETACH _src")
-        except Exception:
-            pass
+        conn.execute("DETACH _src")
 
 
 def pull(dst_path: str, conn: duckdb.DuckDBPyConnection, db_name: str) -> None:
-    """
-    Full-replace mirror: for every table in DuckLake, drop the local copy and
-    recreate it via CREATE TABLE AS SELECT.  No constraints are copied.
-    After this completes, run `sync.py c2b` to propagate into Bayesian DBs.
-    """
+    """After this completes, run `sync.py restore --all` to recreate missing projects."""
     conn.execute(f"ATTACH '{dst_path}' AS _dst")
     try:
-        tables = _ducklake_tables(conn, db_name)
-        if not tables:
-            print("  (no tables in DuckLake)")
-            return
-        for tbl in tables:
-            print(f"  {tbl} … ", end="", flush=True)
-            conn.execute(f'DROP TABLE IF EXISTS _dst.main."{tbl}"')
-            conn.execute(
-                f'CREATE TABLE _dst.main."{tbl}" AS SELECT * FROM "{db_name}".main."{tbl}"'
-            )
-            n = conn.execute(
-                f'SELECT COUNT(*) FROM _dst.main."{tbl}"'
-            ).fetchone()[0]
-            print(f"{n} rows")
+        _mirror(conn, db_name, "_dst")
     finally:
-        try:
-            conn.execute("DETACH _dst")
-        except Exception:
-            pass
+        conn.execute("DETACH _dst")
 
 
 def status(conn: duckdb.DuckDBPyConnection, db_name: str) -> None:
-    tables = _ducklake_tables(conn, db_name)
+    tables = _tables(conn, db_name)
     if not tables:
         print(f"  (no tables in {db_name})")
         return
@@ -163,12 +158,12 @@ def main() -> None:
     try:
         if args.cmd == "push":
             print(f"Pushing {args.src} → DuckLake ({args.db}) …")
-            push(args.src, conn)
+            push(args.src, conn, args.db)
             print("Done.")
         elif args.cmd == "pull":
             print(f"Pulling DuckLake ({args.db}) → {args.dst} …")
             pull(args.dst, conn, args.db)
-            print("Done.  Run: python sync.py c2b --all")
+            print("Done.  Run: python sync.py restore --all")
         else:
             print(f"\n=== DuckLake ({args.db}) ===")
             status(conn, args.db)

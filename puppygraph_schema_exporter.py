@@ -7,21 +7,19 @@ replaces only the [`graph`](example/schema_example.json:13) section, and writes 
 result to a user-specified output path.
 
 Included tables:
-- vertex tables: tables with a [`bayesian_network`](sync.py:135) column and no [`from_id`](sync.py:150) column
-- edge tables: tables with a [`from_id`](sync.py:150) column
+- vertex tables: tables with a [`bayesian_network`](sync.py) column and no [`from_id`](sync.py) column
+- edge tables: tables with a [`from_id`](sync.py) column
 
 Excluded tables:
-- [`cpt`](main.py:62)
-- [`label`](main.py:71)
-- [`project_node`](sync.py:291)
-- [`relation`](main.py:51)
-- [`node`](sync.py:267)
-- [`edge`](sync.py:276)
+- [`cpt`](main.py)
+- [`label`](main.py)
+- [`project_node`](sync.py)
+- [`relation`](main.py)
 
 Assumptions:
-- vertex tables expose an [`id`](neo4j_exporter.py:53) column
-- edge tables expose [`from_id`](sync.py:150) and [`to_id`](sync.py:150) columns
-- all remaining supported columns except [`properties`](main.py:45) are exported as PuppyGraph attributes
+- vertex tables expose an [`id`](neo4j_exporter.py) column
+- edge tables expose [`from_id`](sync.py) and [`to_id`](sync.py) columns
+- all remaining supported columns except [`properties`](main.py) are exported as PuppyGraph attributes
 """
 
 from __future__ import annotations
@@ -32,7 +30,7 @@ import sys
 from pathlib import Path
 from typing import Any
 
-EXCLUDED_TABLES = {"cpt", "label", "project_node", "relation", "node", "edge"}
+EXCLUDED_TABLES = {"cpt", "label", "project_node", "relation"}
 DEFAULT_TEMPLATE = Path("example/schema_example.json")
 DEFAULT_DB = Path("central.duckdb")
 DEFAULT_CATALOG = "ddt"
