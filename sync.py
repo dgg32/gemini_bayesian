@@ -79,6 +79,8 @@ from pathlib import Path
 
 import duckdb
 
+from schema import init_project_schema
+
 PROJECTS_DIR   = Path("projects")
 CENTRAL_DB     = Path("central.duckdb")
 DEFAULT_STATES = ["Yes", "No"]
@@ -392,54 +394,7 @@ def _open_bayesian(project: str, projects_dir: Path,
     path = str(projects_dir / f"{project}.duckdb")
     conn = duckdb.connect(path, read_only=read_only)
     if not read_only:
-        conn.execute("DROP TABLE IF EXISTS nodes")
-        for stmt in (
-            "ALTER TABLE node RENAME COLUMN category TO label",
-            "ALTER TABLE category RENAME TO label",
-        ):
-            try:
-                conn.execute(stmt)
-            except Exception:
-                pass
-        conn.execute("CREATE SEQUENCE IF NOT EXISTS node_id_seq START 1")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS node (
-                id         INTEGER DEFAULT nextval('node_id_seq') PRIMARY KEY,
-                name       VARCHAR UNIQUE NOT NULL,
-                states     VARCHAR[],
-                label      VARCHAR DEFAULT '',
-                properties VARCHAR DEFAULT '{}'
-            )
-        """)
-        conn.execute("ALTER TABLE node ADD COLUMN IF NOT EXISTS label      VARCHAR DEFAULT ''")
-        conn.execute("ALTER TABLE node ADD COLUMN IF NOT EXISTS properties VARCHAR DEFAULT '{}'")
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS relation (
-                source   INTEGER NOT NULL,
-                target   INTEGER NOT NULL,
-                position INTEGER NOT NULL DEFAULT 0,
-                label    VARCHAR DEFAULT '',
-                PRIMARY KEY (source, target)
-            )
-        """)
-        conn.execute("ALTER TABLE relation ADD COLUMN IF NOT EXISTS label      VARCHAR DEFAULT ''")
-        conn.execute("ALTER TABLE relation ADD COLUMN IF NOT EXISTS properties VARCHAR DEFAULT '{}'")
-
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS cpt (
-                node_id     INTEGER NOT NULL,
-                col_index   INTEGER NOT NULL,
-                state_index INTEGER NOT NULL,
-                probability DOUBLE NOT NULL DEFAULT 0.0,
-                PRIMARY KEY (node_id, col_index, state_index)
-            )
-        """)
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS label (
-                name  VARCHAR PRIMARY KEY,
-                color VARCHAR NOT NULL DEFAULT '#ffffcc'
-            )
-        """)
+        init_project_schema(conn)
     return conn
 
 

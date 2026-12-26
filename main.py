@@ -22,6 +22,7 @@ from network import (
     validate_node,
     zero_cpt,
 )
+from schema import init_project_schema
 
 # ── Project storage ──────────────────────────────────────────────────────────
 
@@ -36,61 +37,6 @@ DEFAULT_PROJECT = "default"
 _lock = threading.RLock()
 
 
-def _init_schema(conn: duckdb.DuckDBPyConnection) -> None:
-    """Create tables in a freshly opened (or existing) project DB."""
-    # Migration: drop legacy single-table schema if present
-    conn.execute("DROP TABLE IF EXISTS nodes")
-
-    # Migration: rename category column/table → label
-    try:
-        conn.execute("ALTER TABLE node RENAME COLUMN category TO label")
-    except Exception:
-        pass
-    try:
-        conn.execute("ALTER TABLE category RENAME TO label")
-    except Exception:
-        pass
-
-    conn.execute("CREATE SEQUENCE IF NOT EXISTS node_id_seq START 1")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS node (
-            id         INTEGER DEFAULT nextval('node_id_seq') PRIMARY KEY,
-            name       VARCHAR UNIQUE NOT NULL,
-            states     VARCHAR[],
-            label      VARCHAR DEFAULT '',
-            properties VARCHAR DEFAULT '{}'
-        )
-    """)
-    conn.execute("ALTER TABLE node ADD COLUMN IF NOT EXISTS label VARCHAR DEFAULT ''")
-    conn.execute("ALTER TABLE node ADD COLUMN IF NOT EXISTS properties VARCHAR DEFAULT '{}'")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS relation (
-            source   INTEGER NOT NULL,
-            target   INTEGER NOT NULL,
-            position INTEGER NOT NULL DEFAULT 0,
-            label    VARCHAR DEFAULT '',
-            PRIMARY KEY (source, target)
-        )
-    """)
-    conn.execute("ALTER TABLE relation ADD COLUMN IF NOT EXISTS label VARCHAR DEFAULT ''")
-    conn.execute("ALTER TABLE relation ADD COLUMN IF NOT EXISTS properties VARCHAR DEFAULT '{}'")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS cpt (
-            node_id     INTEGER NOT NULL,
-            col_index   INTEGER NOT NULL,
-            state_index INTEGER NOT NULL,
-            probability DOUBLE  NOT NULL DEFAULT 0.0,
-            PRIMARY KEY (node_id, col_index, state_index)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS label (
-            name  VARCHAR PRIMARY KEY,
-            color VARCHAR NOT NULL DEFAULT '#ffffcc'
-        )
-    """)
-
-
 def _validate_project(name: str) -> None:
     if not re.match(r'^[a-zA-Z0-9_-]+$', name):
         raise HTTPException(status_code=400, detail=f"Invalid project name: '{name}'")
@@ -101,7 +47,7 @@ def _get_conn(project: str) -> duckdb.DuckDBPyConnection:
     if project not in _connections:
         db_path = PROJECTS_DIR / f"{project}.duckdb"
         conn = duckdb.connect(str(db_path))
-        _init_schema(conn)
+        init_project_schema(conn)
         _connections[project] = conn
     return _connections[project]
 

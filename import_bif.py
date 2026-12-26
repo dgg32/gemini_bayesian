@@ -20,58 +20,10 @@ from pathlib import Path
 import duckdb
 from pgmpy.readwrite import BIFReader
 
+from schema import init_project_schema
+
 PROJECTS_DIR = Path("projects")
 DEFAULT_PROJECT = "default"
-
-
-def _init_schema(conn: duckdb.DuckDBPyConnection) -> None:
-    # Migration: rename category column/table → label
-    try:
-        conn.execute("ALTER TABLE node RENAME COLUMN category TO label")
-    except Exception:
-        pass
-    try:
-        conn.execute("ALTER TABLE category RENAME TO label")
-    except Exception:
-        pass
-
-    conn.execute("CREATE SEQUENCE IF NOT EXISTS node_id_seq START 1")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS node (
-            id         INTEGER DEFAULT nextval('node_id_seq') PRIMARY KEY,
-            name       VARCHAR UNIQUE NOT NULL,
-            states     VARCHAR[],
-            label      VARCHAR DEFAULT '',
-            properties VARCHAR DEFAULT '{}'
-        )
-    """)
-    conn.execute("ALTER TABLE node ADD COLUMN IF NOT EXISTS label VARCHAR DEFAULT ''")
-    conn.execute("ALTER TABLE node ADD COLUMN IF NOT EXISTS properties VARCHAR DEFAULT '{}'")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS relation (
-            source   INTEGER NOT NULL,
-            target   INTEGER NOT NULL,
-            position INTEGER NOT NULL DEFAULT 0,
-            label    VARCHAR DEFAULT '',
-            PRIMARY KEY (source, target)
-        )
-    """)
-    conn.execute("ALTER TABLE relation ADD COLUMN IF NOT EXISTS label VARCHAR DEFAULT ''")
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS cpt (
-            node_id     INTEGER NOT NULL,
-            col_index   INTEGER NOT NULL,
-            state_index INTEGER NOT NULL,
-            probability DOUBLE  NOT NULL DEFAULT 0.0,
-            PRIMARY KEY (node_id, col_index, state_index)
-        )
-    """)
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS label (
-            name  VARCHAR PRIMARY KEY,
-            color VARCHAR NOT NULL DEFAULT '#ffffcc'
-        )
-    """)
 
 
 def import_bif(bif_path: str, db_path: str, overwrite: bool = False) -> None:
@@ -84,7 +36,7 @@ def import_bif(bif_path: str, db_path: str, overwrite: bool = False) -> None:
 
     conn = duckdb.connect(db_path)
     try:
-        _init_schema(conn)
+        init_project_schema(conn)
 
         if overwrite:
             print("  Clearing existing data ...")
